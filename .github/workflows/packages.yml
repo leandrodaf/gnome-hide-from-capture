@@ -1,0 +1,106 @@
+name: Packages
+
+# Builds the patched mutter for the version Ubuntu 24.04 ships now, tests it
+# and publishes the packages as a release, where install.sh gets them.
+#
+# The daily run is what picks up a new mutter from Ubuntu. It does nothing
+# when the release for the current version already exists. A run fails when
+# the patch no longer applies or a test breaks, and then nothing is published.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'mutter/**'
+      - 'extension/**'
+      - 'tests/**'
+      - '.github/workflows/packages.yml'
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+  artifact-metadata: write
+
+concurrency:
+  group: packages
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Find the mutter version Ubuntu ships now
+        id: version
+        run: |
+          base="$(docker run --rm ubuntu:24.04 sh -c \
+            'apt-get update -qq >/dev/null 2>&1 && apt-cache policy libmutter-14-0' \
+            | awk '/Candidate:/ {print $2}')"
+          if [ -z "$base" ] || [ "$base" = "(none)" ]; then
+            echo "could not find the mutter version in the Ubuntu archive" >&2
+            exit 1
+          fi
+          version="${base}+hfc$(tr -d '[:space:]' < mutter/REVISION)"
+          # A release tag cannot hold every character of a Debian version.
+          tag="$(printf '%s' "$version" | tr '+~:' '-..')"
+          if gh release view "$tag" >/dev/null 2>&1; then published=true; else published=false; fi
+          {
+            echo "base=$base"
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "published=$published"
+          } >> "$GITHUB_OUTPUT"
+          echo "mutter \`$version\`, release \`$tag\`, already published: $published" >> "$GITHUB_STEP_SUMMARY"
+
+      # On a schedule there is nothing to do once the release exists. On a
+      # push the build and the tests still run, to check the change.
+      - name: Build the packages
+        if: steps.version.outputs.published == 'false' || github.event_name != 'schedule'
+        env:
+          BASE: ${{ steps.version.outputs.base }}
+        run: ./mutter/build.sh "$BASE"
+
+      - name: Test them
+        if: steps.version.outputs.published == 'false' || github.event_name != 'schedule'
+        run: ./tests/run.sh
+
+      - name: Pack them
+        if: steps.version.outputs.published == 'false'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          test "$(cat dist/VERSION)" = "$VERSION"
+          mkdir out
+          (cd dist && tar -czf ../out/packages.tar.gz --owner=0 --group=0 VERSION *.deb)
+          (cd out && sha256sum packages.tar.gz > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Attest where they were built
+        if: steps.version.outputs.published == 'false'
+        uses: actions/attest@v4
+        with:
+          subject-path: out/packages.tar.gz
+
+      - name: Publish the release
+        if: steps.version.outputs.published == 'false'
+        env:
+          BASE: ${{ steps.version.outputs.base }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh release create "$TAG" out/packages.tar.gz out/SHA256SUMS \
+            --target "$GITHUB_SHA" --title "mutter $VERSION" --notes-file - <<EOF
+          mutter packages for Ubuntu 24.04 with the exclude-from-capture patch, built from the Ubuntu source of mutter \`$BASE\` at commit $GITHUB_SHA.
+
+          To install, clone this repository and run \`./install.sh\`: it downloads these packages. See the [README](https://github.com/$GITHUB_REPOSITORY#readme).
+
+          To check that \`packages.tar.gz\` was built here, by this workflow:
+
+              gh attestation verify packages.tar.gz --repo $GITHUB_REPOSITORY
+          EOF
