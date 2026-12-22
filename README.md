@@ -10,13 +10,12 @@ It is made of a patch to mutter (GNOME's compositor) and a GNOME Shell extension
 
 | | |
 | --- | --- |
-| System | Ubuntu 24.04 (GNOME 46, mutter 46.2) |
+| System | Ubuntu 24.04 (GNOME 46, mutter 46.2), up to date |
 | Session | **Wayland** ("Ubuntu on Wayland" at the login screen). Nothing is hidden in an X11 session. |
-| To build | Docker |
-| To install | `sudo` |
+| To install | `git` and `sudo` |
 
-Other distributions and other GNOME versions are not supported: the build scripts produce
-Ubuntu packages, and the patch was written against mutter 46.2.
+Other distributions and other GNOME versions are not supported: the packages are built for
+Ubuntu 24.04, and the patch was written against mutter 46.2.
 
 ## Quick start
 
@@ -26,29 +25,21 @@ Ubuntu packages, and the patch was written against mutter 46.2.
    git clone https://github.com/leandrodaf/gnome-hide-from-capture.git && cd gnome-hide-from-capture
    ```
 
-2. Build the patched mutter packages. This runs in a container and installs nothing. The first
-   run takes several minutes; later runs take about three.
-
-   ```bash
-   ./mutter/build.sh
-   ```
-
-3. Optional: run the tests in a container, without touching your system.
-
-   ```bash
-   ./tests/run.sh
-   ```
-
-4. Install the packages and the extension. It asks for your `sudo` password.
+2. Install. This downloads the patched mutter packages that match your system, replaces the
+   mutter packages you have with them, and installs the extension. It asks for your `sudo`
+   password.
 
    ```bash
    ./install.sh
    ```
 
-5. Log out. At the login screen, click your user, click the gear in the bottom-right corner,
+3. Log out. At the login screen, click your user, click the gear in the bottom-right corner,
    choose **Ubuntu on Wayland**, and log in.
 
-6. Check that it is active (see [Check that it works](#check-that-it-works)).
+4. Check that it is active (see [Check that it works](#check-that-it-works)).
+
+If the installer says there are no ready-made packages for your mutter, update the system
+(`sudo apt update && sudo apt upgrade`) and run it again.
 
 ## Hide a window
 
@@ -213,11 +204,30 @@ screen sharing again. The extension warns you at login when that happens ("Hide 
 está inativa"). To put the patch back:
 
 ```bash
-./mutter/build.sh && ./install.sh
+git pull && ./install.sh
 ```
 
-Then log out and in. If the patch no longer applies to the new mutter, `build.sh` stops at the
-`quilt push` step and nothing is installed.
+Then log out and in. Packages for a new mutter are built automatically, usually within a day
+of Ubuntu releasing it. Until then the installer says there are none, and you can build them
+yourself.
+
+## Build the packages yourself
+
+You need Docker. The build runs in a container and installs nothing; the first run takes
+several minutes, later runs about three.
+
+```bash
+./mutter/build.sh
+```
+
+Optionally, test them in a container, without touching your system:
+
+```bash
+./tests/run.sh
+```
+
+Then `./install.sh` uses the packages you built instead of downloading. If the patch no longer
+applies to a new mutter, `build.sh` stops at the `quilt push` step.
 
 ## Uninstall
 
@@ -242,6 +252,18 @@ cost, and it is only paid while someone is capturing the screen and a hidden win
   menu item and messages are in Portuguese.
 - [install.sh](install.sh) replaces only the mutter packages already on your system and
   installs the extension for your user.
+- [.github/workflows/packages.yml](.github/workflows/packages.yml) builds the packages for the
+  mutter that Ubuntu ships, runs the tests and publishes them as a
+  [release](https://github.com/leandrodaf/gnome-hide-from-capture/releases). It runs every
+  day, so a new mutter from Ubuntu gets its packages without anyone doing anything.
+
+The downloaded packages are checked against the checksum published with them. To also check
+that they were built by that workflow from this repository, download `packages.tar.gz` from
+the release and run:
+
+```bash
+gh attestation verify packages.tar.gz --repo leandrodaf/gnome-hide-from-capture
+```
 
 When you change the patch, raise the number in [mutter/REVISION](mutter/REVISION). It becomes
 the `N` in the package version suffix `+hfcN`, and that is how `apt` sees the new build as an
