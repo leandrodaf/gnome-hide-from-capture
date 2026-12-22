@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.hide-from-capture"
+          path="/org/gnome/shell/extensions/hide-from-capture/">
+    <key name="hidden-apps" type="as">
+      <default>[]</default>
+      <summary>Apps always hidden from capture</summary>
+      <description>
+        Windows whose WM_CLASS or application id is in this list are left
+        out of screen captures as soon as they open. Case is ignored.
+      </description>
+    </key>
+    <key name="toggle-focused-window" type="as">
+      <default><![CDATA[['<Super><Shift>h']]]></default>
+      <summary>Toggle hiding the focused window from capture</summary>
+    </key>
+  </schema>
+</schemalist>

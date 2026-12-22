@@ -1,0 +1,6 @@
+{
+  "uuid": "test-helper@local",
+  "name": "Test helper",
+  "description": "Test only: lets the end-to-end test drive the shell through org.gnome.Shell.Eval.",
+  "shell-version": ["46"]
+}

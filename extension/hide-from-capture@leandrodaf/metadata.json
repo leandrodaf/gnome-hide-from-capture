@@ -1,0 +1,10 @@
+{
+  "uuid": "hide-from-capture@leandrodaf",
+  "name": "Hide from Capture",
+  "description": "Esconde janelas das transmissões de tela: a janela continua na sua tela, mas não aparece para quem assiste. Precisa do mutter com o patch exclude-from-capture.",
+  "shell-version": ["46"],
+  "settings-schema": "org.gnome.shell.extensions.hide-from-capture",
+  "session-modes": ["user", "unlock-dialog"],
+  "url": "https://github.com/leandrodaf/gnome-hide-from-capture",
+  "version": 1
+}

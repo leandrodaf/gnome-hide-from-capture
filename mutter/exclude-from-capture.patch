@@ -1,0 +1,1145 @@
+Description: Let windows be excluded from screen capture
+ A window marked as excluded from capture stays on screen but is left out of
+ screen casts of a monitor or of an area of the screen, like windows with
+ WDA_EXCLUDEFROMCAPTURE on Windows.
+ .
+ A window gets the mark in one of three ways:
+  - an X11 client sets the _MUTTER_EXCLUDE_FROM_CAPTURE property (CARDINAL,
+    non-zero) on its own window;
+  - a program, X11 or Wayland, calls ExcludeClient() of the D-Bus service
+    org.gnome.Mutter.CaptureExclusion: all the windows of that process are
+    left out for as long as it stays on the bus;
+  - a shell extension calls meta_window_set_exclude_from_capture().
+ Dialogs, menus and tooltips of a marked window follow it.
+ .
+ The "Effective" property of the D-Bus service tells a program whether being
+ excluded really hides it, which is only the case in a Wayland session.
+ .
+ Monitor screen casts normally copy what was painted for the monitor. While
+ a marked window exists, the stage is painted again for the stream with
+ CLUTTER_PAINT_FLAG_SKIP_CAPTURE_EXCLUDED, which skips the marked actors.
+ Screen casts of a single window are not affected.
+Forwarded: no
+Last-Update: 2026-12-22
+---
+diff --git a/clutter/clutter/clutter-actor.c b/clutter/clutter/clutter-actor.c
+index f9487b9..80e058e 100644
+--- a/clutter/clutter/clutter-actor.c
++++ b/clutter/clutter/clutter-actor.c
+@@ -731,6 +731,7 @@ struct _ClutterActorPrivate
+   guint needs_redraw : 1;
+   guint needs_finish_layout : 1;
+   guint stage_relative_modelview_valid : 1;
++  guint exclude_from_capture : 1;
+ };
+ 
+ enum
+@@ -3444,6 +3445,16 @@ clutter_actor_paint (ClutterActor        *self,
+   if (!clutter_actor_is_mapped (self))
+     return;
+ 
++  /* Actors marked as excluded from capture are left out of paints made on
++   * behalf of a screen capture, e.g. a screen cast of a whole monitor. This
++   * is checked here, before effects run, so that a cached offscreen effect
++   * or a ClutterClone cannot bring the actor back into the capture.
++   */
++  if (G_UNLIKELY (priv->exclude_from_capture) &&
++      (clutter_paint_context_get_paint_flags (paint_context) &
++       CLUTTER_PAINT_FLAG_SKIP_CAPTURE_EXCLUDED))
++    return;
++
+ #ifdef HAVE_PROFILER
+   COGL_TRACE_SCOPED_ANCHOR (ClutterActorPaint);
+ 
+@@ -13347,6 +13358,50 @@ _clutter_actor_set_in_clone_paint (ClutterActor *self,
+   self->priv->in_clone_paint = is_in_clone_paint;
+ }
+ 
++/**
++ * clutter_actor_set_exclude_from_capture:
++ * @self: a #ClutterActor
++ * @exclude: whether to leave @self out of screen captures
++ *
++ * Marks @self as excluded from capture. An excluded actor is painted as
++ * usual on screen, but is skipped by paints that carry
++ * %CLUTTER_PAINT_FLAG_SKIP_CAPTURE_EXCLUDED.
++ */
++void
++clutter_actor_set_exclude_from_capture (ClutterActor *self,
++                                        gboolean      exclude)
++{
++  ClutterActorPrivate *priv;
++
++  g_return_if_fail (CLUTTER_IS_ACTOR (self));
++
++  priv = self->priv;
++  exclude = !!exclude;
++
++  if (priv->exclude_from_capture == exclude)
++    return;
++
++  priv->exclude_from_capture = exclude;
++
++  /* Make sure ongoing captures get a frame reflecting the new state. */
++  clutter_actor_queue_redraw (self);
++}
++
++/**
++ * clutter_actor_get_exclude_from_capture:
++ * @self: a #ClutterActor
++ *
++ * Returns: %TRUE if @self is left out of paints made with
++ *   %CLUTTER_PAINT_FLAG_SKIP_CAPTURE_EXCLUDED
++ */
++gboolean
++clutter_actor_get_exclude_from_capture (ClutterActor *self)
++{
++  g_return_val_if_fail (CLUTTER_IS_ACTOR (self), FALSE);
++
++  return self->priv->exclude_from_capture;
++}
++
+ /**
+  * clutter_actor_is_in_clone_paint:
+  * @self: a #ClutterActor
+diff --git a/clutter/clutter/clutter-actor.h b/clutter/clutter/clutter-actor.h
+index c0510c9..b78d10e 100644
+--- a/clutter/clutter/clutter-actor.h
++++ b/clutter/clutter/clutter-actor.h
+@@ -527,6 +527,11 @@ gboolean                        clutter_actor_should_pick
+ CLUTTER_EXPORT
+ gboolean                        clutter_actor_is_in_clone_paint                 (ClutterActor               *self);
+ CLUTTER_EXPORT
++void                            clutter_actor_set_exclude_from_capture          (ClutterActor               *self,
++                                                                                 gboolean                    exclude);
++CLUTTER_EXPORT
++gboolean                        clutter_actor_get_exclude_from_capture          (ClutterActor               *self);
++CLUTTER_EXPORT
+ gboolean                        clutter_actor_get_paint_box                     (ClutterActor               *self,
+                                                                                  ClutterActorBox            *box);
+ 
+diff --git a/clutter/clutter/clutter-paint-context.h b/clutter/clutter/clutter-paint-context.h
+index 9a9e665..bae866d 100644
+--- a/clutter/clutter/clutter-paint-context.h
++++ b/clutter/clutter/clutter-paint-context.h
+@@ -34,6 +34,7 @@ typedef enum _ClutterPaintFlag
+   CLUTTER_PAINT_FLAG_NO_CURSORS = 1 << 0,
+   CLUTTER_PAINT_FLAG_FORCE_CURSORS = 1 << 1,
+   CLUTTER_PAINT_FLAG_CLEAR = 1 << 2,
++  CLUTTER_PAINT_FLAG_SKIP_CAPTURE_EXCLUDED = 1 << 3,
+ } ClutterPaintFlag;
+ 
+ #define CLUTTER_TYPE_PAINT_CONTEXT (clutter_paint_context_get_type ())
+diff --git a/src/backends/meta-screen-cast-area-stream-src.c b/src/backends/meta-screen-cast-area-stream-src.c
+index 5d8f5e2..898e68c 100644
+--- a/src/backends/meta-screen-cast-area-stream-src.c
++++ b/src/backends/meta-screen-cast-area-stream-src.c
+@@ -475,7 +475,8 @@ meta_screen_cast_area_stream_src_record_to_buffer (MetaScreenCastStreamSrc   *sr
+   ClutterStage *stage;
+   MtkRectangle *area;
+   float scale;
+-  ClutterPaintFlag paint_flags = CLUTTER_PAINT_FLAG_CLEAR;
++  ClutterPaintFlag paint_flags = (CLUTTER_PAINT_FLAG_CLEAR |
++                                  CLUTTER_PAINT_FLAG_SKIP_CAPTURE_EXCLUDED);
+ 
+   stage = get_stage (area_src);
+   area = meta_screen_cast_area_stream_get_area (area_stream);
+@@ -517,7 +518,8 @@ meta_screen_cast_area_stream_src_record_to_framebuffer (MetaScreenCastStreamSrc
+   ClutterStage *stage;
+   MtkRectangle *area;
+   float scale;
+-  ClutterPaintFlag paint_flags = CLUTTER_PAINT_FLAG_CLEAR;
++  ClutterPaintFlag paint_flags = (CLUTTER_PAINT_FLAG_CLEAR |
++                                  CLUTTER_PAINT_FLAG_SKIP_CAPTURE_EXCLUDED);
+ 
+   stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
+   area = meta_screen_cast_area_stream_get_area (area_stream);
+diff --git a/src/backends/meta-screen-cast-monitor-stream-src.c b/src/backends/meta-screen-cast-monitor-stream-src.c
+index b13b25d..877c2ce 100644
+--- a/src/backends/meta-screen-cast-monitor-stream-src.c
++++ b/src/backends/meta-screen-cast-monitor-stream-src.c
+@@ -34,6 +34,8 @@
+ #include "clutter/clutter.h"
+ #include "clutter/clutter-mutter.h"
+ #include "core/boxes-private.h"
++#include "meta/compositor-mutter.h"
++#include "meta/meta-context.h"
+ 
+ struct _MetaScreenCastMonitorStreamSrc
+ {
+@@ -130,6 +132,35 @@ meta_screen_cast_monitor_stream_src_get_specs (MetaScreenCastStreamSrc *src,
+   return TRUE;
+ }
+ 
++/*
++ * Whether any window asked to be left out of screen captures. While there is
++ * one, frames cannot be copied from what was painted for the monitor, as
++ * that includes the window; the stage is painted again for the stream
++ * instead, without it.
++ *
++ * This deliberately does not look at whether the window is showing or where
++ * it is: it may also be painted through a clone, e.g. in the overview.
++ */
++static gboolean
++has_capture_excluded_windows (MetaScreenCastMonitorStreamSrc *monitor_src)
++{
++  MetaBackend *backend = get_backend (monitor_src);
++  MetaContext *context = meta_backend_get_context (backend);
++  MetaDisplay *display = meta_context_get_display (context);
++  GList *l;
++
++  if (!display)
++    return FALSE;
++
++  for (l = meta_get_window_actors (display); l; l = l->next)
++    {
++      if (clutter_actor_get_exclude_from_capture (CLUTTER_ACTOR (l->data)))
++        return TRUE;
++    }
++
++  return FALSE;
++}
++
+ static gboolean
+ maybe_record_frame_on_idle (gpointer user_data)
+ {
+@@ -168,7 +199,8 @@ stage_painted (MetaStage        *stage,
+   if (!clutter_frame_get_target_presentation_time (frame, &presentation_time_us))
+     presentation_time_us = g_get_monotonic_time ();
+ 
+-  if (meta_screen_cast_stream_src_uses_dma_bufs (src))
++  if (meta_screen_cast_stream_src_uses_dma_bufs (src) &&
++      !has_capture_excluded_windows (monitor_src))
+     {
+       MetaScreenCastRecordFlag flags = META_SCREEN_CAST_RECORD_FLAG_NONE;
+       MetaScreenCastPaintPhase paint_phase =
+@@ -558,7 +590,8 @@ meta_screen_cast_monitor_stream_src_record_to_buffer (MetaScreenCastStreamSrc
+   MetaMonitor *monitor;
+   MetaLogicalMonitor *logical_monitor;
+   float scale;
+-  ClutterPaintFlag paint_flags = CLUTTER_PAINT_FLAG_CLEAR;
++  ClutterPaintFlag paint_flags = (CLUTTER_PAINT_FLAG_CLEAR |
++                                  CLUTTER_PAINT_FLAG_SKIP_CAPTURE_EXCLUDED);
+ 
+   monitor = get_monitor (monitor_src);
+   logical_monitor = meta_monitor_get_logical_monitor (monitor);
+@@ -689,7 +722,8 @@ meta_screen_cast_monitor_stream_src_record_to_framebuffer (MetaScreenCastStreamS
+ stage_paint:
+   if (do_stage_paint)
+     {
+-      ClutterPaintFlag paint_flags = CLUTTER_PAINT_FLAG_CLEAR;
++      ClutterPaintFlag paint_flags = (CLUTTER_PAINT_FLAG_CLEAR |
++                                      CLUTTER_PAINT_FLAG_SKIP_CAPTURE_EXCLUDED);
+ 
+       switch (meta_screen_cast_stream_get_cursor_mode (stream))
+         {
+diff --git a/src/compositor/meta-cullable.c b/src/compositor/meta-cullable.c
+index 6e55809..bbf107b 100644
+--- a/src/compositor/meta-cullable.c
++++ b/src/compositor/meta-cullable.c
+@@ -122,14 +122,29 @@ cull_out_children_common (MetaCullable    *cullable,
+         {
+           g_autoptr (MtkRegion) actor_region = NULL;
+           g_autoptr (MtkRegion) reduced_region = NULL;
++          g_autoptr (MtkRegion) scratch_region = NULL;
++          MtkRegion *child_region = region;
+           graphene_matrix_t actor_transform, inverted_actor_transform;
+ 
++          /* An actor that is left out of screen captures covers what is
++           * below it on screen, but not in the captures. Let it work out its
++           * own unobscured region without taking anything away from the
++           * actors below, so that those keep being redrawn and the captures
++           * do not go stale under it.
++           */
++          if (method == meta_cullable_cull_unobscured &&
++              clutter_actor_get_exclude_from_capture (child))
++            {
++              scratch_region = mtk_region_copy (region);
++              child_region = scratch_region;
++            }
++
+           clutter_actor_get_transform (child, &actor_transform);
+ 
+           if (graphene_matrix_is_identity (&actor_transform))
+             {
+               /* No transformation needed, simply pass through to child */
+-              method (META_CULLABLE (child), region);
++              method (META_CULLABLE (child), child_region);
+               continue;
+             }
+ 
+@@ -142,7 +157,7 @@ cull_out_children_common (MetaCullable    *cullable,
+             }
+ 
+           actor_region =
+-            region_apply_transform_expand_maybe_ref (region,
++            region_apply_transform_expand_maybe_ref (child_region,
+                                                      &inverted_actor_transform);
+ 
+           g_assert (actor_region);
+@@ -155,7 +170,7 @@ cull_out_children_common (MetaCullable    *cullable,
+ 
+           g_assert (reduced_region);
+ 
+-          mtk_region_intersect (region, reduced_region);
++          mtk_region_intersect (child_region, reduced_region);
+         }
+       else
+         {
+diff --git a/src/compositor/meta-window-actor.c b/src/compositor/meta-window-actor.c
+index b3f028a..e92ca0f 100644
+--- a/src/compositor/meta-window-actor.c
++++ b/src/compositor/meta-window-actor.c
+@@ -543,6 +543,9 @@ meta_window_actor_constructed (GObject *object)
+ 
+   init_surface_actor (self);
+ 
++  clutter_actor_set_exclude_from_capture (CLUTTER_ACTOR (self),
++                                          meta_window_is_excluded_from_capture (window));
++
+   meta_window_actor_update_opacity (self);
+ 
+   meta_window_actor_sync_updates_frozen (self);
+diff --git a/src/compositor/meta-window-group.c b/src/compositor/meta-window-group.c
+index 0b29409..ea36bb2 100644
+--- a/src/compositor/meta-window-group.c
++++ b/src/compositor/meta-window-group.c
+@@ -50,6 +50,22 @@ cullable_iface_init (MetaCullableInterface *iface)
+   iface->cull_redraw_clip = meta_window_group_cull_redraw_clip;
+ }
+ 
++static gboolean
++has_capture_excluded_child (ClutterActor *actor)
++{
++  ClutterActorIter iter;
++  ClutterActor *child;
++
++  clutter_actor_iter_init (&iter, actor);
++  while (clutter_actor_iter_next (&iter, &child))
++    {
++      if (clutter_actor_get_exclude_from_capture (child))
++        return TRUE;
++    }
++
++  return FALSE;
++}
++
+ static void
+ meta_window_group_paint (ClutterActor        *actor,
+                          ClutterPaintContext *paint_context)
+@@ -66,6 +82,15 @@ meta_window_group_paint (ClutterActor        *actor,
+   if (!redraw_clip)
+     goto fail;
+ 
++  /* Culling assumes every window is painted: a window clips out what is
++   * below its opaque parts. A capture that skips some windows would get
++   * holes there, so paint without culling in that case.
++   */
++  if ((clutter_paint_context_get_paint_flags (paint_context) &
++       CLUTTER_PAINT_FLAG_SKIP_CAPTURE_EXCLUDED) &&
++      has_capture_excluded_child (actor))
++    goto fail;
++
+   /* Normally we expect an actor to be drawn at it's position on the screen.
+    * However, if we're inside the paint of a ClutterClone, that won't be the
+    * case and we need to compensate.
+diff --git a/src/core/display-private.h b/src/core/display-private.h
+index 9bb6c44..1a14731 100644
+--- a/src/core/display-private.h
++++ b/src/core/display-private.h
+@@ -30,6 +30,7 @@
+ 
+ #include "clutter/clutter.h"
+ #include "core/keybindings-private.h"
++#include "core/meta-capture-exclusion.h"
+ #include "core/meta-gesture-tracker-private.h"
+ #include "core/meta-pad-action-mapper.h"
+ #include "core/stack-tracker.h"
+@@ -150,6 +151,8 @@ struct _MetaDisplay
+ 
+   MetaSoundPlayer *sound_player;
+ 
++  MetaCaptureExclusion *capture_exclusion;
++
+   MetaSelectionSource *selection_source;
+   GBytes *saved_clipboard;
+   gchar *saved_clipboard_mimetype;
+diff --git a/src/core/display.c b/src/core/display.c
+index 7c80bcc..272dff0 100644
+--- a/src/core/display.c
++++ b/src/core/display.c
+@@ -1083,6 +1083,8 @@ meta_display_new (MetaContext  *context,
+ 
+   display->sound_player = g_object_new (META_TYPE_SOUND_PLAYER, NULL);
+ 
++  display->capture_exclusion = meta_capture_exclusion_new (display);
++
+   /* Done opening new display */
+   display->display_opening = FALSE;
+ 
+@@ -1257,6 +1259,7 @@ meta_display_close (MetaDisplay *display,
+   g_clear_object (&display->startup_notification);
+   g_clear_object (&display->workspace_manager);
+   g_clear_object (&display->sound_player);
++  g_clear_pointer (&display->capture_exclusion, meta_capture_exclusion_free);
+ 
+   meta_clipboard_manager_shutdown (display);
+   g_clear_object (&display->selection);
+diff --git a/src/core/meta-capture-exclusion.c b/src/core/meta-capture-exclusion.c
+new file mode 100644
+index 0000000..d6543b7
+--- /dev/null
++++ b/src/core/meta-capture-exclusion.c
+@@ -0,0 +1,330 @@
++/*
++ * Copyright (C) 2026 gnome-hide-from-capture
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License as
++ * published by the Free Software Foundation; either version 2 of the
++ * License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++/*
++ * org.gnome.Mutter.CaptureExclusion: lets a program leave its own windows
++ * out of screen captures, whatever toolkit or windowing system it uses.
++ *
++ * A program calls ExcludeClient() from the process that owns its windows.
++ * From then on every window of that process, including the ones it opens
++ * later, is excluded from capture, for as long as the program stays on the
++ * bus: when it exits or drops the connection, the request is gone with it.
++ *
++ * The "Effective" property tells the program whether that really hides it:
++ * only when screen captures go through this compositor, which is the case
++ * in a Wayland session and not in an X11 one.
++ */
++
++#include "config.h"
++
++#include "core/meta-capture-exclusion.h"
++
++#include <gio/gio.h>
++
++#include "core/display-private.h"
++#include "core/window-private.h"
++#include "meta/util.h"
++
++#define META_CAPTURE_EXCLUSION_DBUS_SERVICE "org.gnome.Mutter.CaptureExclusion"
++#define META_CAPTURE_EXCLUSION_DBUS_PATH "/org/gnome/Mutter/CaptureExclusion"
++#define META_CAPTURE_EXCLUSION_DBUS_IFACE "org.gnome.Mutter.CaptureExclusion"
++#define META_CAPTURE_EXCLUSION_API_VERSION 1
++
++static const char introspection_xml[] =
++  "<node>"
++  "  <interface name='" META_CAPTURE_EXCLUSION_DBUS_IFACE "'>"
++  "    <method name='ExcludeClient'/>"
++  "    <method name='IncludeClient'/>"
++  "    <property name='Version' type='u' access='read'/>"
++  "    <property name='Effective' type='b' access='read'/>"
++  "  </interface>"
++  "</node>";
++
++struct _MetaCaptureExclusion
++{
++  MetaDisplay *display;
++
++  GDBusNodeInfo *introspection;
++  guint name_id;
++  GDBusConnection *connection;
++  guint registration_id;
++  GCancellable *cancellable;
++
++  /* Unique bus name of a client (char *) to its MetaCaptureExclusionClient */
++  GHashTable *clients;
++};
++
++typedef struct
++{
++  pid_t pid;
++  guint watch_id;
++} MetaCaptureExclusionClient;
++
++typedef struct
++{
++  MetaCaptureExclusion *exclusion;
++  GDBusMethodInvocation *invocation;
++} MetaCaptureExclusionRequest;
++
++static void
++meta_capture_exclusion_client_free (MetaCaptureExclusionClient *client)
++{
++  g_clear_handle_id (&client->watch_id, g_bus_unwatch_name);
++  g_free (client);
++}
++
++static void
++on_client_vanished (GDBusConnection *connection,
++                    const char      *name,
++                    gpointer         user_data)
++{
++  MetaCaptureExclusion *exclusion = user_data;
++
++  if (g_hash_table_remove (exclusion->clients, name))
++    meta_window_sync_capture_exclusion_for_display (exclusion->display);
++}
++
++static void
++on_client_pid_received (GObject      *source,
++                        GAsyncResult *result,
++                        gpointer      user_data)
++{
++  MetaCaptureExclusionRequest *request = user_data;
++  MetaCaptureExclusion *exclusion = request->exclusion;
++  GDBusMethodInvocation *invocation = request->invocation;
++  const char *sender = g_dbus_method_invocation_get_sender (invocation);
++  g_autoptr (GVariant) reply = NULL;
++  g_autoptr (GError) error = NULL;
++  MetaCaptureExclusionClient *client;
++  uint32_t pid;
++
++  g_free (request);
++
++  reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source),
++                                         result, &error);
++  if (!reply)
++    {
++      /* Cancelled: the display is closing and @exclusion is gone. */
++      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++        g_dbus_method_invocation_return_error_literal (invocation,
++                                                       G_DBUS_ERROR,
++                                                       G_DBUS_ERROR_FAILED,
++                                                       "Shutting down");
++      else
++        g_dbus_method_invocation_return_gerror (invocation, error);
++      return;
++    }
++
++  g_variant_get (reply, "(u)", &pid);
++
++  if (!g_hash_table_contains (exclusion->clients, sender))
++    {
++      client = g_new0 (MetaCaptureExclusionClient, 1);
++      client->pid = (pid_t) pid;
++      g_hash_table_insert (exclusion->clients, g_strdup (sender), client);
++
++      /* If the client is already gone, this reports it right away. */
++      client->watch_id =
++        g_bus_watch_name_on_connection (exclusion->connection,
++                                        sender,
++                                        G_BUS_NAME_WATCHER_FLAGS_NONE,
++                                        NULL,
++                                        on_client_vanished,
++                                        exclusion,
++                                        NULL);
++
++      meta_window_sync_capture_exclusion_for_display (exclusion->display);
++    }
++
++  g_dbus_method_invocation_return_value (invocation, NULL);
++}
++
++static void
++handle_method_call (GDBusConnection       *connection,
++                    const char            *sender,
++                    const char            *object_path,
++                    const char            *interface_name,
++                    const char            *method_name,
++                    GVariant              *parameters,
++                    GDBusMethodInvocation *invocation,
++                    gpointer               user_data)
++{
++  MetaCaptureExclusion *exclusion = user_data;
++
++  if (g_strcmp0 (method_name, "ExcludeClient") == 0)
++    {
++      MetaCaptureExclusionRequest *request;
++
++      if (g_hash_table_contains (exclusion->clients, sender))
++        {
++          g_dbus_method_invocation_return_value (invocation, NULL);
++          return;
++        }
++
++      request = g_new0 (MetaCaptureExclusionRequest, 1);
++      request->exclusion = exclusion;
++      request->invocation = invocation;
++
++      /* The windows of a client are found by its process: ask the bus,
++       * which knows it from the socket, instead of trusting the caller. */
++      g_dbus_connection_call (connection,
++                              "org.freedesktop.DBus",
++                              "/org/freedesktop/DBus",
++                              "org.freedesktop.DBus",
++                              "GetConnectionUnixProcessID",
++                              g_variant_new ("(s)", sender),
++                              G_VARIANT_TYPE ("(u)"),
++                              G_DBUS_CALL_FLAGS_NONE,
++                              -1,
++                              exclusion->cancellable,
++                              on_client_pid_received,
++                              request);
++    }
++  else if (g_strcmp0 (method_name, "IncludeClient") == 0)
++    {
++      if (g_hash_table_remove (exclusion->clients, sender))
++        meta_window_sync_capture_exclusion_for_display (exclusion->display);
++
++      g_dbus_method_invocation_return_value (invocation, NULL);
++    }
++  else
++    {
++      g_dbus_method_invocation_return_error (invocation,
++                                             G_DBUS_ERROR,
++                                             G_DBUS_ERROR_UNKNOWN_METHOD,
++                                             "Unknown method %s", method_name);
++    }
++}
++
++static GVariant *
++handle_get_property (GDBusConnection  *connection,
++                     const char       *sender,
++                     const char       *object_path,
++                     const char       *interface_name,
++                     const char       *property_name,
++                     GError          **error,
++                     gpointer          user_data)
++{
++  if (g_strcmp0 (property_name, "Version") == 0)
++    return g_variant_new_uint32 (META_CAPTURE_EXCLUSION_API_VERSION);
++
++  /* An X11 program reads the screen straight from the X server, so nothing
++   * done here can keep a window out of what it captures. */
++  if (g_strcmp0 (property_name, "Effective") == 0)
++    return g_variant_new_boolean (meta_is_wayland_compositor ());
++
++  g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_PROPERTY,
++               "Unknown property %s", property_name);
++  return NULL;
++}
++
++static const GDBusInterfaceVTable interface_vtable = {
++  .method_call = handle_method_call,
++  .get_property = handle_get_property,
++};
++
++static void
++on_bus_acquired (GDBusConnection *connection,
++                 const char      *name,
++                 gpointer         user_data)
++{
++  MetaCaptureExclusion *exclusion = user_data;
++  g_autoptr (GError) error = NULL;
++
++  exclusion->connection = g_object_ref (connection);
++  exclusion->registration_id =
++    g_dbus_connection_register_object (connection,
++                                       META_CAPTURE_EXCLUSION_DBUS_PATH,
++                                       exclusion->introspection->interfaces[0],
++                                       &interface_vtable,
++                                       exclusion,
++                                       NULL,
++                                       &error);
++  if (!exclusion->registration_id)
++    g_warning ("Failed to export %s: %s",
++               META_CAPTURE_EXCLUSION_DBUS_IFACE, error->message);
++}
++
++MetaCaptureExclusion *
++meta_capture_exclusion_new (MetaDisplay *display)
++{
++  MetaCaptureExclusion *exclusion;
++
++  exclusion = g_new0 (MetaCaptureExclusion, 1);
++  exclusion->display = display;
++  exclusion->cancellable = g_cancellable_new ();
++  exclusion->clients =
++    g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
++                           (GDestroyNotify) meta_capture_exclusion_client_free);
++  exclusion->introspection =
++    g_dbus_node_info_new_for_xml (introspection_xml, NULL);
++  g_assert (exclusion->introspection);
++
++  exclusion->name_id =
++    g_bus_own_name (G_BUS_TYPE_SESSION,
++                    META_CAPTURE_EXCLUSION_DBUS_SERVICE,
++                    G_BUS_NAME_OWNER_FLAGS_NONE,
++                    on_bus_acquired,
++                    NULL,
++                    NULL,
++                    exclusion,
++                    NULL);
++
++  return exclusion;
++}
++
++void
++meta_capture_exclusion_free (MetaCaptureExclusion *exclusion)
++{
++  g_cancellable_cancel (exclusion->cancellable);
++  g_clear_object (&exclusion->cancellable);
++
++  if (exclusion->connection && exclusion->registration_id)
++    g_dbus_connection_unregister_object (exclusion->connection,
++                                         exclusion->registration_id);
++  g_clear_handle_id (&exclusion->name_id, g_bus_unown_name);
++  g_clear_pointer (&exclusion->clients, g_hash_table_unref);
++  g_clear_object (&exclusion->connection);
++  g_clear_pointer (&exclusion->introspection, g_dbus_node_info_unref);
++  g_free (exclusion);
++}
++
++gboolean
++meta_capture_exclusion_has_clients (MetaCaptureExclusion *exclusion)
++{
++  return g_hash_table_size (exclusion->clients) > 0;
++}
++
++gboolean
++meta_capture_exclusion_has_pid (MetaCaptureExclusion *exclusion,
++                                pid_t                 pid)
++{
++  GHashTableIter iter;
++  MetaCaptureExclusionClient *client;
++
++  if (pid <= 0)
++    return FALSE;
++
++  g_hash_table_iter_init (&iter, exclusion->clients);
++  while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &client))
++    {
++      if (client->pid == pid)
++        return TRUE;
++    }
++
++  return FALSE;
++}
+diff --git a/src/core/meta-capture-exclusion.h b/src/core/meta-capture-exclusion.h
+new file mode 100644
+index 0000000..a507170
+--- /dev/null
++++ b/src/core/meta-capture-exclusion.h
+@@ -0,0 +1,34 @@
++/*
++ * Copyright (C) 2026 gnome-hide-from-capture
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License as
++ * published by the Free Software Foundation; either version 2 of the
++ * License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <glib.h>
++#include <sys/types.h>
++
++#include "meta/types.h"
++
++typedef struct _MetaCaptureExclusion MetaCaptureExclusion;
++
++MetaCaptureExclusion * meta_capture_exclusion_new (MetaDisplay *display);
++
++void meta_capture_exclusion_free (MetaCaptureExclusion *exclusion);
++
++gboolean meta_capture_exclusion_has_clients (MetaCaptureExclusion *exclusion);
++
++gboolean meta_capture_exclusion_has_pid (MetaCaptureExclusion *exclusion,
++                                         pid_t                 pid);
+diff --git a/src/core/window-private.h b/src/core/window-private.h
+index 4ebef50..51a2c60 100644
+--- a/src/core/window-private.h
++++ b/src/core/window-private.h
+@@ -565,6 +565,9 @@ struct _MetaWindow
+   guint is_alive : 1;
+ 
+   guint in_workspace_change : 1;
++
++  /* Whether the window asked to be left out of screen captures */
++  guint exclude_from_capture : 1;
+ };
+ 
+ struct _MetaWindowClass
+@@ -830,6 +833,10 @@ MetaLogicalMonitor * meta_window_get_highest_scale_monitor (MetaWindow *window);
+ void meta_window_update_monitor (MetaWindow                   *window,
+                                  MetaWindowUpdateMonitorFlags  flags);
+ 
++void meta_window_sync_capture_exclusion (MetaWindow *window);
++
++void meta_window_sync_capture_exclusion_for_display (MetaDisplay *display);
++
+ void meta_window_set_urgent (MetaWindow *window,
+                              gboolean    urgent);
+ 
+diff --git a/src/core/window.c b/src/core/window.c
+index 93721ef..133d90a 100644
+--- a/src/core/window.c
++++ b/src/core/window.c
+@@ -218,6 +218,7 @@ enum
+   PROP_DISPLAY,
+   PROP_EFFECT,
+   PROP_SUSPEND_STATE,
++  PROP_EXCLUDE_FROM_CAPTURE,
+ 
+   PROP_LAST,
+ };
+@@ -439,6 +440,9 @@ meta_window_get_property(GObject         *object,
+     case PROP_SUSPEND_STATE:
+       g_value_set_enum (value, priv->suspend_state);
+       break;
++    case PROP_EXCLUDE_FROM_CAPTURE:
++      g_value_set_boolean (value, win->exclude_from_capture);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -461,6 +465,9 @@ meta_window_set_property(GObject         *object,
+     case PROP_EFFECT:
+       win->pending_compositor_effect = g_value_get_int (value);
+       break;
++    case PROP_EXCLUDE_FROM_CAPTURE:
++      meta_window_set_exclude_from_capture (win, g_value_get_boolean (value));
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -607,6 +614,19 @@ meta_window_class_init (MetaWindowClass *klass)
+                        META_WINDOW_SUSPEND_STATE_ACTIVE,
+                        G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+ 
++  /**
++   * MetaWindow:exclude-from-capture:
++   *
++   * Whether the window is left out of screen captures, such as a screen
++   * cast of the monitor it is on. The window stays visible on screen.
++   */
++  obj_props[PROP_EXCLUDE_FROM_CAPTURE] =
++    g_param_spec_boolean ("exclude-from-capture", NULL, NULL,
++                          FALSE,
++                          G_PARAM_READWRITE |
++                          G_PARAM_EXPLICIT_NOTIFY |
++                          G_PARAM_STATIC_STRINGS);
++
+   g_object_class_install_properties (object_class, PROP_LAST, obj_props);
+ 
+   window_signals[WORKSPACE_CHANGED] =
+@@ -7447,6 +7467,9 @@ meta_window_set_transient_for (MetaWindow *window,
+ 
+   g_set_object (&window->transient_for, parent);
+ 
++  if (!window->constructing)
++    meta_window_sync_capture_exclusion (window);
++
+   /* update stacking constraints */
+   if (!window->override_redirect)
+     meta_stack_update_transient (window->display->stack, window);
+@@ -7701,6 +7724,184 @@ meta_window_allows_resize (MetaWindow *window)
+   return META_WINDOW_ALLOWS_RESIZE (window);
+ }
+ 
++/*
++ * Whether the program @window belongs to asked, through
++ * org.gnome.Mutter.CaptureExclusion, for its windows to be left out.
++ */
++static gboolean
++is_client_excluded_from_capture (MetaWindow *window)
++{
++  MetaCaptureExclusion *exclusion;
++  pid_t pid;
++
++  if (!window->display)
++    return FALSE;
++
++  /* Finding the process of a window may take a round trip to the X server:
++   * only do it when some program did ask. */
++  exclusion = window->display->capture_exclusion;
++  if (!exclusion || !meta_capture_exclusion_has_clients (exclusion))
++    return FALSE;
++
++  pid = window->client_pid;
++#ifdef HAVE_WAYLAND
++  /* A Wayland window on its way out has no surface to ask anymore. */
++  if (pid == 0 &&
++      window->client_type == META_WINDOW_CLIENT_TYPE_WAYLAND &&
++      !meta_window_get_wayland_surface (window))
++    return FALSE;
++#endif
++  if (pid == 0 && !window->unmanaging)
++    pid = meta_window_get_pid (window);
++
++  return meta_capture_exclusion_has_pid (exclusion, pid);
++}
++
++/**
++ * meta_window_is_excluded_from_capture:
++ * @window: a #MetaWindow
++ *
++ * Whether @window is effectively left out of screen captures. This is the
++ * case when the window itself was marked with
++ * meta_window_set_exclude_from_capture(), when it belongs to a marked
++ * window (a dialog, menu or tooltip of it), or when the program it belongs
++ * to asked for all its windows to be left out, through
++ * org.gnome.Mutter.CaptureExclusion.
++ *
++ * Returns: %TRUE if @window does not show up in screen captures
++ */
++gboolean
++meta_window_is_excluded_from_capture (MetaWindow *window)
++{
++  MetaWindow *w;
++
++  g_return_val_if_fail (META_IS_WINDOW (window), FALSE);
++
++  for (w = window; w; w = w->transient_for)
++    {
++      if (w->exclude_from_capture)
++        return TRUE;
++    }
++
++  if (is_client_excluded_from_capture (window))
++    return TRUE;
++
++#ifdef HAVE_X11_CLIENT
++  /* X11 menus and tooltips are override-redirect windows that often do not
++   * say which window they belong to. Tie those to the windows of the client
++   * that created them, so the menu of a hidden window is hidden too.
++   */
++  if (window->override_redirect &&
++      !window->transient_for &&
++      window->client_type == META_WINDOW_CLIENT_TYPE_X11)
++    {
++      GSList *windows, *l;
++      gboolean excluded = FALSE;
++
++      windows = meta_display_list_windows (window->display, META_LIST_DEFAULT);
++      for (l = windows; l; l = l->next)
++        {
++          MetaWindow *other = l->data;
++
++          if (other->exclude_from_capture &&
++              other->client_type == META_WINDOW_CLIENT_TYPE_X11 &&
++              meta_window_x11_is_same_client (window, other))
++            {
++              excluded = TRUE;
++              break;
++            }
++        }
++      g_slist_free (windows);
++
++      if (excluded)
++        return TRUE;
++    }
++#endif
++
++  return FALSE;
++}
++
++/**
++ * meta_window_get_exclude_from_capture:
++ * @window: a #MetaWindow
++ *
++ * Returns: %TRUE if @window itself was marked to be left out of screen
++ *   captures. See also meta_window_is_excluded_from_capture().
++ */
++gboolean
++meta_window_get_exclude_from_capture (MetaWindow *window)
++{
++  g_return_val_if_fail (META_IS_WINDOW (window), FALSE);
++
++  return window->exclude_from_capture;
++}
++
++static void
++sync_capture_exclusion (MetaWindow *window)
++{
++  MetaWindowActor *window_actor = meta_window_actor_from_window (window);
++
++  if (!window_actor)
++    return;
++
++  clutter_actor_set_exclude_from_capture (CLUTTER_ACTOR (window_actor),
++                                          meta_window_is_excluded_from_capture (window));
++}
++
++/*
++ * Whether a window is effectively excluded depends on other windows too (see
++ * meta_window_is_excluded_from_capture()), so update all of them. This only
++ * runs when a mark or a transient relationship changes.
++ */
++void
++meta_window_sync_capture_exclusion (MetaWindow *window)
++{
++  if (!window->display)
++    return;
++
++  meta_window_sync_capture_exclusion_for_display (window->display);
++}
++
++void
++meta_window_sync_capture_exclusion_for_display (MetaDisplay *display)
++{
++  GSList *windows, *l;
++
++  windows = meta_display_list_windows (display,
++                                       META_LIST_INCLUDE_OVERRIDE_REDIRECT);
++  for (l = windows; l; l = l->next)
++    sync_capture_exclusion (l->data);
++  g_slist_free (windows);
++}
++
++/**
++ * meta_window_set_exclude_from_capture:
++ * @window: a #MetaWindow
++ * @exclude: whether to leave @window out of screen captures
++ *
++ * Marks @window as excluded from capture. An excluded window is shown on
++ * screen as usual, but does not appear in screen casts of a monitor or of
++ * an area of the screen. Its dialogs, menus and tooltips follow it.
++ */
++void
++meta_window_set_exclude_from_capture (MetaWindow *window,
++                                      gboolean    exclude)
++{
++  g_return_if_fail (META_IS_WINDOW (window));
++
++  exclude = !!exclude;
++
++  if (window->exclude_from_capture == exclude)
++    return;
++
++  window->exclude_from_capture = exclude;
++
++  meta_window_sync_capture_exclusion (window);
++
++  g_object_notify_by_pspec (G_OBJECT (window),
++                            obj_props[PROP_EXCLUDE_FROM_CAPTURE]);
++}
++
+ void
+ meta_window_set_urgent (MetaWindow *window,
+                         gboolean    urgent)
+diff --git a/src/meson.build b/src/meson.build
+index a84cd79..c980c46 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -354,6 +354,8 @@ mutter_sources = [
+   'core/meta-anonymous-file.h',
+   'core/meta-border.c',
+   'core/meta-border.h',
++  'core/meta-capture-exclusion.c',
++  'core/meta-capture-exclusion.h',
+   'core/meta-clipboard-manager.c',
+   'core/meta-clipboard-manager.h',
+   'core/meta-close-dialog.c',
+diff --git a/src/meta/window.h b/src/meta/window.h
+index d6f7e0e..1aa1a3f 100644
+--- a/src/meta/window.h
++++ b/src/meta/window.h
+@@ -417,6 +417,16 @@ gboolean meta_window_is_always_on_all_workspaces (MetaWindow *window);
+ META_EXPORT
+ gboolean meta_window_is_above (MetaWindow *window);
+ 
++META_EXPORT
++void     meta_window_set_exclude_from_capture (MetaWindow *window,
++                                               gboolean    exclude);
++
++META_EXPORT
++gboolean meta_window_get_exclude_from_capture (MetaWindow *window);
++
++META_EXPORT
++gboolean meta_window_is_excluded_from_capture (MetaWindow *window);
++
+ META_EXPORT
+ gboolean meta_window_allows_move (MetaWindow *window);
+ 
+diff --git a/src/x11/atomnames.h b/src/x11/atomnames.h
+index 080fcbb..068e0d4 100644
+--- a/src/x11/atomnames.h
++++ b/src/x11/atomnames.h
+@@ -73,6 +73,7 @@ item(_MUTTER_VERSION)
+ item(_MUTTER_FRAME_FOR)
+ item(_MUTTER_FRAME_EXTENTS)
+ item(_MUTTER_NEEDS_FRAME)
++item(_MUTTER_EXCLUDE_FROM_CAPTURE)
+ item(WM_CLIENT_MACHINE)
+ item(MANAGER)
+ item(TARGETS)
+diff --git a/src/x11/window-props.c b/src/x11/window-props.c
+index c18b3ea..3353b2f 100644
+--- a/src/x11/window-props.c
++++ b/src/x11/window-props.c
+@@ -1832,6 +1832,22 @@ reload_bypass_compositor (MetaWindow    *window,
+   priv->bypass_compositor = requested_value;
+ }
+ 
++static void
++reload_exclude_from_capture (MetaWindow    *window,
++                             MetaPropValue *value,
++                             gboolean       initial)
++{
++  if (value->type != META_PROP_VALUE_INVALID)
++    {
++      meta_window_set_exclude_from_capture (window, value->v.cardinal != 0);
++    }
++  else if (!initial)
++    {
++      /* The client removed the property. */
++      meta_window_set_exclude_from_capture (window, FALSE);
++    }
++}
++
+ static void
+ reload_window_opacity (MetaWindow    *window,
+                        MetaPropValue *value,
+@@ -1939,6 +1955,7 @@ meta_x11_display_init_window_prop_hooks (MetaX11Display *x11_display)
+     { x11_display->atom__NET_WM_STRUT_PARTIAL, META_PROP_VALUE_INVALID, reload_struts, NONE },
+     { x11_display->atom__NET_WM_BYPASS_COMPOSITOR, META_PROP_VALUE_CARDINAL,  reload_bypass_compositor, LOAD_INIT | INCLUDE_OR },
+     { x11_display->atom__NET_WM_WINDOW_OPACITY, META_PROP_VALUE_CARDINAL, reload_window_opacity, LOAD_INIT | INCLUDE_OR },
++    { x11_display->atom__MUTTER_EXCLUDE_FROM_CAPTURE, META_PROP_VALUE_CARDINAL, reload_exclude_from_capture, LOAD_INIT | INCLUDE_OR },
+     { 0 },
+   };
+   MetaWindowPropHooks *table;
+diff --git a/src/x11/window-x11.c b/src/x11/window-x11.c
+index 443f40f..b79975d 100644
+--- a/src/x11/window-x11.c
++++ b/src/x11/window-x11.c
+@@ -2599,6 +2599,13 @@ meta_window_same_client (MetaWindow *window,
+           (meta_window_x11_get_xwindow (other_window) & ~resource_mask));
+ }
+ 
++gboolean
++meta_window_x11_is_same_client (MetaWindow *window,
++                                MetaWindow *other_window)
++{
++  return meta_window_same_client (window, other_window);
++}
++
+ static void
+ meta_window_move_resize_request (MetaWindow  *window,
+                                  guint        value_mask,
+diff --git a/src/x11/window-x11.h b/src/x11/window-x11.h
+index 205eaaa..75227a4 100644
+--- a/src/x11/window-x11.h
++++ b/src/x11/window-x11.h
+@@ -112,3 +112,6 @@ gboolean meta_window_x11_has_alpha_channel (MetaWindow *window);
+ 
+ META_EXPORT
+ Window meta_window_x11_get_xwindow (MetaWindow *window);
++
++gboolean meta_window_x11_is_same_client (MetaWindow *window,
++                                         MetaWindow *other_window);
