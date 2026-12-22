@@ -23,7 +23,7 @@ Ubuntu packages, and the patch was written against mutter 46.2.
 1. Get the code:
 
    ```bash
-   git clone git@github.com:leandrodaf/gnome-hide-from-capture.git && cd gnome-hide-from-capture
+   git clone https://github.com/leandrodaf/gnome-hide-from-capture.git && cd gnome-hide-from-capture
    ```
 
 2. Build the patched mutter packages. This runs in a container and installs nothing. The first
@@ -280,3 +280,8 @@ Tested on Ubuntu 24.04 with mutter `46.2-1ubuntu0.24.04.18` and an NVIDIA GPU (d
 the container and in the headless session described above. Both use a virtual monitor. A
 session on a physical monitor, where mutter presents frames through KMS, runs the same capture
 code but has not been verified yet.
+
+## License
+
+GPL-2.0-or-later, the license of mutter and GNOME Shell, which this work derives from. See
+[LICENSE](LICENSE).
