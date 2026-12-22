@@ -1,78 +1,153 @@
 # gnome-hide-from-capture
 
-Esconde janelas das transmissões de tela no GNOME: a janela continua na sua tela, mas quem
-assiste à transmissão da tela inteira não a vê. É o equivalente do `WDA_EXCLUDEFROMCAPTURE` do
-Windows, que o GNOME não tem.
+Hide windows from screen sharing on GNOME. A hidden window stays on your screen, but people
+watching your full-screen share, or a screen recording, do not see it. This is what
+`WDA_EXCLUDEFROMCAPTURE` does on Windows; GNOME has no such feature.
 
-Feito para o Ubuntu 24.04 (GNOME 46, mutter 46.2), na sessão **Wayland**.
+It is made of a patch to mutter (GNOME's compositor) and a GNOME Shell extension.
 
-## Como funciona
+## Requirements
 
-São duas peças:
-
-1. **Patch no mutter** ([mutter/exclude-from-capture.patch](mutter/exclude-from-capture.patch)).
-   O mutter é quem entrega a imagem para a transmissão. Normalmente ele copia a imagem que já
-   desenhou para o monitor. Com o patch, enquanto existir uma janela marcada, ele desenha a tela
-   uma segunda vez só para a transmissão, pulando as janelas marcadas. O custo é esse segundo
-   desenho, e só enquanto alguém transmite.
-2. **Extensão do GNOME Shell** ([extension/](extension/hide-from-capture@leandrodaf)). Decide
-   quais janelas levam a marca: menu da janela, atalho e regras por app. O patch funciona sem
-   ela para apps que se escondem sozinhos.
-
-Menus, diálogos e dicas de uma janela marcada somem junto com ela.
-
-## Como marcar uma janela
-
-| Forma | Como |
+| | |
 | --- | --- |
-| O próprio app (qualquer um) | chama `ExcludeClient` do serviço D-Bus `org.gnome.Mutter.CaptureExclusion`; veja [abaixo](#um-app-que-se-esconde-sozinho) |
-| O próprio app (só X11) | põe na sua janela a propriedade `_MUTTER_EXCLUDE_FROM_CAPTURE` (CARDINAL) com valor 1 |
-| Menu da janela | clique direito na barra de título, "Esconder das transmissões" |
-| Atalho | `Super+Shift+H` esconde ou mostra a janela em foco |
-| Regra por app | lista `hidden-apps` da extensão: classe da janela (WM_CLASS) ou id do app |
-| Arquivo `.desktop` do app | `X-HideFromCapture=true` |
+| System | Ubuntu 24.04 (GNOME 46, mutter 46.2) |
+| Session | **Wayland** ("Ubuntu on Wayland" at the login screen). Nothing is hidden in an X11 session. |
+| To build | Docker |
+| To install | `sudo` |
 
-Marcar pela linha de comando uma janela X11 qualquer (clique nela depois de rodar):
+Other distributions and other GNOME versions are not supported: the build scripts produce
+Ubuntu packages, and the patch was written against mutter 46.2.
+
+## Quick start
+
+1. Get the code:
+
+   ```bash
+   git clone git@github.com:leandrodaf/gnome-hide-from-capture.git && cd gnome-hide-from-capture
+   ```
+
+2. Build the patched mutter packages. This runs in a container and installs nothing. The first
+   run takes several minutes; later runs take about three.
+
+   ```bash
+   ./mutter/build.sh
+   ```
+
+3. Optional: run the tests in a container, without touching your system.
+
+   ```bash
+   ./tests/run.sh
+   ```
+
+4. Install the packages and the extension. It asks for your `sudo` password.
+
+   ```bash
+   ./install.sh
+   ```
+
+5. Log out. At the login screen, click your user, click the gear in the bottom-right corner,
+   choose **Ubuntu on Wayland**, and log in.
+
+6. Check that it is active (see [Check that it works](#check-that-it-works)).
+
+## Hide a window
+
+Pick whichever fits. The window disappears from the share at once and stays on your screen.
+
+| How | What to do |
+| --- | --- |
+| Keyboard shortcut | Focus the window and press `Super+Shift+H`. Press again to show it. |
+| Window menu | Right-click the title bar and choose **Esconder das transmissões** ("hide from screen sharing"). A check mark shows it is hidden. |
+| Always hide an app | Add the app to the extension's list (below). |
+| From the app's `.desktop` file | Add the line `X-HideFromCapture=true`. |
+| From the app itself | See [Make your app hide itself](#make-your-app-hide-itself). |
+
+Dialogs, menus and tooltips of a hidden window are hidden with it.
+
+### Always hide an app
+
+Add the app's window class (`WM_CLASS`) or application id to the `hidden-apps` list, either in
+the extension's preferences or from a terminal:
+
+```bash
+gsettings --schemadir ~/.local/share/gnome-shell/extensions/hide-from-capture@leandrodaf/schemas set org.gnome.shell.extensions.hide-from-capture hidden-apps "['my-app']"
+```
+
+The preferences window needs the `gnome-shell-extension-prefs` package.
+
+### Hide any X11 window from a terminal
+
+Run this, then click the window:
 
 ```bash
 xprop -f _MUTTER_EXCLUDE_FROM_CAPTURE 32c -set _MUTTER_EXCLUDE_FROM_CAPTURE 1
 ```
 
-Editar a lista de apps sempre escondidos sem abrir as preferências:
+## Check that it works
 
-```bash
-gsettings --schemadir ~/.local/share/gnome-shell/extensions/hide-from-capture@leandrodaf/schemas set org.gnome.shell.extensions.hide-from-capture hidden-apps "['anno-copiloto']"
-```
+After logging in on Wayland:
 
-A tela de preferências da extensão precisa do pacote `gnome-shell-extension-prefs`.
+1. The session is Wayland. This prints `wayland`:
 
-## Um app que se esconde sozinho
+   ```bash
+   echo $XDG_SESSION_TYPE
+   ```
 
-O mutter com o patch oferece um serviço D-Bus na sessão, sem depender da extensão:
+2. The patched mutter is running and hiding is in effect. This prints `(<true>,)`:
+
+   ```bash
+   gdbus call --session --dest org.gnome.Mutter.CaptureExclusion --object-path /org/gnome/Mutter/CaptureExclusion --method org.freedesktop.DBus.Properties.Get org.gnome.Mutter.CaptureExclusion Effective
+   ```
+
+   An error saying the name "was not provided by any .service files" means the mutter that is
+   running does not have the patch: install again, then log out and in.
+
+3. Start sharing your **entire screen** (Google Meet, OBS, or GNOME's own screen recording),
+   focus any window and press `Super+Shift+H`. The window leaves the share and stays on your
+   screen.
+
+## What is hidden and what is not
+
+| Capture | A hidden window |
+| --- | --- |
+| Sharing the entire screen (Meet, Discord, Zoom, OBS, remote desktop) | is left out |
+| GNOME's own screen recording (screen or area) | is left out |
+| Sharing a single window | no change: only the chosen window is shared |
+| Screenshots (Print Screen) | **is visible**: screenshots are not changed |
+| Any capture in an **X11** session | **is visible**: X11 programs read the screen straight from the X server |
+| Virtual monitors (a screen extended over the network) | **is visible** |
+
+Only **windows** are hidden. What GNOME itself draws for a program is still in the share: its
+notifications, its icon in the top bar and the dock, the microphone-in-use indicator and its
+name in Alt+Tab. A program that must go unnoticed should avoid system notifications and show
+its messages inside its own window.
+
+## Make your app hide itself
+
+The patched mutter offers a D-Bus service on the session bus. It works for X11 and native
+Wayland programs and does not need the extension.
 
 | | |
 | --- | --- |
-| Nome e interface | `org.gnome.Mutter.CaptureExclusion` |
-| Objeto | `/org/gnome/Mutter/CaptureExclusion` |
-| `ExcludeClient()` | esconde das transmissões **todas** as janelas do processo que chamou, inclusive as que ele abrir depois |
-| `IncludeClient()` | desfaz |
-| `Version` (u) | versão da interface, hoje 1 |
-| `Effective` (b) | se esconder está valendo de verdade nesta sessão |
+| Name and interface | `org.gnome.Mutter.CaptureExclusion` |
+| Object | `/org/gnome/Mutter/CaptureExclusion` |
+| `ExcludeClient()` | hides **all** windows of the calling process from screen sharing, including the ones it opens later |
+| `IncludeClient()` | undoes it |
+| `Version` (u) | version of the interface, currently 1 |
+| `Effective` (b) | whether hiding really works in this session |
 
-Regras de uso:
+Rules:
 
-- Chame do **mesmo processo** que é dono das janelas. O mutter acha as janelas pelo PID de
-  quem chamou, e esse PID vem do barramento, não do app.
-- Chame **antes de abrir a primeira janela**: assim nem o primeiro quadro dela vai para a
-  transmissão.
-- **Mantenha a conexão aberta.** O pedido vale enquanto o app estiver no barramento; quando ele
-  fecha ou cai, o pedido some junto.
-- Olhe `Effective` antes de mostrar algo que não pode vazar. Ela é `false` na sessão X11, onde
-  os programas leem a tela direto do servidor X e nada do que o mutter faça esconde a janela.
-  Se o serviço nem existir, o mutter instalado não tem o patch (por exemplo, depois de uma
-  atualização do Ubuntu).
+- Call it from the **process that owns the windows**. mutter finds the windows by the caller's
+  PID, which it gets from the bus, not from the program.
+- Call it **before opening the first window**, so not even its first frame is shared.
+- **Keep the connection open.** The request lasts while the program stays on the bus; when it
+  exits or drops the connection, the request is gone.
+- Read `Effective` before showing anything that must not leak. It is `false` in an X11 session.
+  If the service does not exist at all, the running mutter has no patch (for example after an
+  Ubuntu update): treat that as "I am not hidden".
 
-Exemplo em Python (Gio), o mesmo que o teste usa:
+Python (Gio), as the tests do it:
 
 ```python
 from gi.repository import Gio, GLib
@@ -80,11 +155,11 @@ from gi.repository import Gio, GLib
 SERVICE = "org.gnome.Mutter.CaptureExclusion"
 PATH = "/org/gnome/Mutter/CaptureExclusion"
 
-bus = Gio.bus_get_sync(Gio.BusType.SESSION)  # guarde: o pedido vive com a conexão
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)  # keep it: the request lives with the connection
 
 
 def hide_from_capture() -> bool:
-    """Pede para sair das transmissões; devolve se isso está valendo."""
+    """Asks to be left out of screen sharing; returns whether that is in effect."""
     try:
         bus.call_sync(SERVICE, PATH, SERVICE, "ExcludeClient",
                       None, None, Gio.DBusCallFlags.NONE, -1, None)
@@ -93,11 +168,11 @@ def hide_from_capture() -> bool:
             GLib.Variant("(ss)", (SERVICE, "Effective")),
             None, Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
     except GLib.Error:
-        return False  # mutter sem o patch
+        return False  # mutter without the patch
     return effective
 ```
 
-Exemplo em Rust com `zbus` (testado com a versão 6.8, que só tem API assíncrona):
+Rust with `zbus` (tested with 6.8, which only has an async API):
 
 ```rust
 use zbus::{Connection, Proxy};
@@ -115,124 +190,93 @@ async fn hide_from_capture() -> zbus::Result<(Connection, bool)> {
     Ok((connection, effective))
 }
 
-// Sem runtime assíncrono próprio: zbus::block_on(hide_from_capture())
+// Without an async runtime of your own: zbus::block_on(hide_from_capture())
 ```
 
-Com um mutter sem o patch, a chamada falha com `org.freedesktop.DBus.Error.ServiceUnknown`:
-trate o erro como "não estou escondido".
+Node and Electron can make the same call with a D-Bus library such as `dbus-next`, from the
+main process and not from a renderer. That path has not been tested here.
 
-Em Node ou Electron é a mesma chamada com uma biblioteca de D-Bus como `dbus-next` (esse
-caminho não foi testado aqui), feita no processo principal do app, não no de renderização.
+An X11 program can also mark a single window, with no D-Bus: set the property
+`_MUTTER_EXCLUDE_FROM_CAPTURE` (type `CARDINAL`, value 1) on the window before mapping it.
 
-Limites:
+Limits:
 
-- **Só janelas.** Notificações do sistema, o ícone no dock e o indicador de microfone são
-  desenhados pelo GNOME e continuam na transmissão (veja a tabela mais abaixo).
-- **Print Screen** continua mostrando a janela; `Effective` fala só de transmissões.
-- **Flatpak e outros sandboxes:** o app fala com o barramento por um intermediário, então o
-  PID que o mutter vê pode não ser o do app. Nesse caso use a regra da extensão ou o `.desktop`.
-- Qualquer programa da sessão pode esconder as **próprias** janelas das transmissões, do mesmo
-  jeito que já podia com a propriedade X11.
+- **Screenshots** still show the window; `Effective` is about screen sharing only.
+- **Flatpak and other sandboxes** reach the bus through a proxy, so the PID mutter sees may not
+  be the program's. Use the extension's list or the `.desktop` key for those.
+- Any program in the session can hide its **own** windows from screen sharing.
 
-## Instalar
+## After an Ubuntu update
 
-Compilar os pacotes do mutter (em container, não instala nada; leva uns 3 minutos depois da
-primeira vez):
-
-```bash
-./mutter/build.sh
-```
-
-Testar de ponta a ponta em container, sem tocar no sistema:
-
-```bash
-./tests/run.sh
-```
-
-Instalar os pacotes e a extensão (pede a senha do sudo):
-
-```bash
-./install.sh
-```
-
-Depois, sair da sessão e entrar escolhendo **"Ubuntu on Wayland"** na engrenagem da tela de
-login.
-
-Voltar ao mutter original do Ubuntu e remover a extensão:
-
-```bash
-./restore.sh
-```
-
-## O que é escondido e o que não é
-
-| Captura | Janela marcada |
-| --- | --- |
-| Transmissão da tela inteira (Meet, Discord, Zoom, OBS, área de trabalho remota) | fica de fora |
-| Gravação de tela do próprio GNOME (tela ou área) | fica de fora |
-| Transmissão de uma janela só | sem mudança: aparece só a janela escolhida |
-| Captura de tela (Print Screen) | **aparece**: as capturas de imagem não foram alteradas |
-| Qualquer captura na sessão **X11** que não passe pelo GNOME (navegador, Discord) | **aparece**: no X11 o programa lê a tela direto do servidor X |
-| Monitor virtual (tela estendida por rede) | **aparece** |
-
-Só **janelas** são escondidas. O que o próprio GNOME desenha por causa do programa continua na
-transmissão: as notificações dele, o ícone na barra superior e no dock, o indicador de
-microfone em uso e o nome dele no Alt+Tab. Um programa que precisa passar despercebido deve
-evitar notificações do sistema e mostrar seus avisos na própria janela.
-
-## Manutenção
-
-Uma atualização do Ubuntu que traga um mutter novo substitui o modificado, e as janelas voltam
-a aparecer nas transmissões. A extensão avisa no login quando isso acontece ("Hide from Capture
-está inativa"). Para refazer:
+An Ubuntu update that brings a new mutter replaces the patched one, and windows show up in
+screen sharing again. The extension warns you at login when that happens ("Hide from Capture
+está inativa"). To put the patch back:
 
 ```bash
 ./mutter/build.sh && ./install.sh
 ```
 
-Se o patch deixar de aplicar numa versão nova do mutter, o `build.sh` falha no passo
-`quilt push` e nada é instalado.
+Then log out and in. If the patch no longer applies to the new mutter, `build.sh` stops at the
+`quilt push` step and nothing is installed.
 
-Ao mudar o patch, aumente o número em [mutter/REVISION](mutter/REVISION). Ele vira o sufixo
-`+hfcN` da versão do pacote, e é por ele que o `apt` entende o build novo como atualização do
-que já está instalado.
+## Uninstall
 
-## Teste automático
+This puts the stock Ubuntu mutter back and removes the extension. Log out and in afterwards.
 
-[tests/run.sh](tests/run.sh) sobe um GNOME Shell sem tela num container com os pacotes de
-`dist/`, liga a extensão, abre janelas de cores conhecidas e grava uma transmissão de monitor
-pelo mesmo caminho que o compartilhamento de tela usa (`org.gnome.Mutter.ScreenCast` e
-PipeWire). Confere, quadro a quadro, quais cores estão na transmissão.
+```bash
+./restore.sh
+```
 
-Antes da bateria, [tests/wayland.py](tests/wayland.py) abre programas nativos de Wayland
-(GTK 4), escondidos por regra, pelo `.desktop` e pelo serviço D-Bus (este com a extensão
-desligada), e lê **todos** os quadros da transmissão: a janela não pode aparecer nem no
-primeiro quadro depois de abrir.
+## How it works
 
-O container não tem placa de vídeo, então esse teste passa pelo caminho de cópia em memória.
+mutter is what hands the screen image to a screen share. Normally it copies the image it
+already painted for the monitor. With the patch, while a hidden window exists, it paints the
+screen a second time just for the share, skipping the hidden windows. That second paint is the
+cost, and it is only paid while someone is capturing the screen and a hidden window exists.
 
-### Na máquina de verdade
+- [mutter/exclude-from-capture.patch](mutter/exclude-from-capture.patch): the patch. It adds a
+  paint flag to Clutter, a per-window mark, the X11 property, the D-Bus service, and makes
+  monitor and area screen casts skip marked windows.
+- [extension/](extension/hide-from-capture@leandrodaf): the GNOME Shell extension. It decides
+  which windows get the mark: the window menu item, the shortcut and the per-app rules. Its
+  menu item and messages are in Portuguese.
+- [install.sh](install.sh) replaces only the mutter packages already on your system and
+  installs the extension for your user.
 
-[tests/host-run.sh](tests/host-run.sh) faz o mesmo sem container: sobe um segundo GNOME Shell,
-sem tela, com o mutter que está instalado e a placa de vídeo real. Ele roda isolado da sessão
-aberta (pasta pessoal, D-Bus e PipeWire próprios, sem tocar em som nem Bluetooth) e não muda
-nenhuma configuração sua.
+When you change the patch, raise the number in [mutter/REVISION](mutter/REVISION). It becomes
+the `N` in the package version suffix `+hfcN`, and that is how `apt` sees the new build as an
+upgrade of the installed one.
+
+## Tests
+
+[tests/run.sh](tests/run.sh) starts a headless GNOME Shell in a container with the packages
+from `dist/`, opens windows of known colors and records the monitor through
+`org.gnome.Mutter.ScreenCast` and PipeWire, the same path screen sharing uses. It then checks
+which colors are in the frames. It covers every way of hiding a window, including native
+Wayland programs, and reads **every** frame to make sure a hidden window is not even in the
+first frame after it opens. The container has no GPU, so frames travel as memory copies.
+
+[tests/host-run.sh](tests/host-run.sh) runs the same tests on the real machine, with the
+installed mutter and the real GPU, in a second headless GNOME Shell isolated from your session
+(its own home, D-Bus and PipeWire; it does not touch sound or Bluetooth, and changes none of
+your settings):
 
 ```bash
 ./tests/host-run.sh
 ```
 
-Além da bateria do container, ele roda:
-
-- [tests/dmabuf.py](tests/dmabuf.py): lê a transmissão como navegadores e OBS leem numa
-  máquina com placa de vídeo, pedindo buffers DMA-BUF
-  ([tests/dmabuf_grab.c](tests/dmabuf_grab.c)).
-- [tests/app.py](tests/app.py), se `HFC_APP` apontar um programa: abre o programa e confere
-  que as janelas dele estão na tela e fora da transmissão. Exemplo com o anno-copiloto:
+On top of the container tests it reads the screen cast as DMA-BUF, the way browsers and OBS do
+on a machine with a GPU ([tests/dmabuf.py](tests/dmabuf.py)). It can also check a real program:
+point `HFC_APP` at a command that starts it, and the test verifies that its windows are on
+screen and not in the share ([tests/app.py](tests/app.py)):
 
 ```bash
-HFC_APP="$PWD/tests/app-anno-copiloto.sh" ./tests/host-run.sh
+HFC_APP=/path/to/your-app ./tests/host-run.sh
 ```
 
-O que nenhum dos dois testes cobre é a sessão com monitor de verdade: nela o mutter apresenta
-os quadros pelo KMS, e não num monitor virtual. O redesenho da transmissão é o mesmo código.
+## Status
+
+Tested on Ubuntu 24.04 with mutter `46.2-1ubuntu0.24.04.18` and an NVIDIA GPU (driver 595), in
+the container and in the headless session described above. Both use a virtual monitor. A
+session on a physical monitor, where mutter presents frames through KMS, runs the same capture
+code but has not been verified yet.
